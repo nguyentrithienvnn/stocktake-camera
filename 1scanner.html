@@ -1,0 +1,378 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1, maximum-scale=1">
+
+  <title>Stocktake Camera Scanner</title>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 12px;
+      background: #111827;
+      color: white;
+      font-family: Arial, sans-serif;
+    }
+
+    h2 {
+      margin-top: 5px;
+      color: #93c5fd;
+    }
+
+    #reader {
+      width: 100%;
+      max-width: 600px;
+      margin: 12px auto;
+      background: black;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .status {
+      background: #1f2937;
+      padding: 12px;
+      border-radius: 8px;
+      margin: 10px 0;
+      overflow-wrap: anywhere;
+    }
+
+    button {
+      border: none;
+      padding: 12px 18px;
+      border-radius: 6px;
+      font-size: 15px;
+      font-weight: bold;
+      margin: 4px;
+    }
+
+    .green {
+      background: #16a34a;
+      color: white;
+    }
+
+    .red {
+      background: #dc2626;
+      color: white;
+    }
+
+    .gray {
+      background: #64748b;
+      color: white;
+    }
+
+    #debug {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #030712;
+      color: #a7f3d0;
+      padding: 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+
+<body>
+
+  <h2>STOCKTAKE CAMERA</h2>
+
+  <div class="status" id="status">
+    Initializing...
+  </div>
+
+  <div id="reader"></div>
+
+  <div style="text-align:center">
+    <button class="green" onclick="startCamera()">START CAMERA</button>
+    <button class="red" onclick="stopCamera()">STOP CAMERA</button>
+    <button class="gray" onclick="closePage()">CLOSE</button>
+  </div>
+
+  <div class="status">
+    Last barcode: <b id="lastBarcode">---</b>
+  </div>
+
+  <b>DEBUG LOG</b>
+  <pre id="debug"></pre>
+
+<script>
+  // =====================================================
+  // 1. CONFIGURATION
+  // =====================================================
+
+  const params = new URLSearchParams(window.location.search);
+
+  const token = params.get("token") || "";
+  const parentOrigin = params.get("parent") || "";
+
+  let scanner = null;
+  let isRunning = false;
+  let scanLocked = false;
+
+  // =====================================================
+  // 2. DEBUG
+  // =====================================================
+
+  function debug(message, data) {
+    const time = new Date().toLocaleTimeString();
+
+    let output = "[" + time + "] " + message;
+
+    if (data !== undefined) {
+      try {
+        output += "\n" + JSON.stringify(data);
+      } catch (e) {
+        output += "\n" + String(data);
+      }
+    }
+
+    const box = document.getElementById("debug");
+    box.textContent += output + "\n\n";
+    box.scrollTop = box.scrollHeight;
+
+    console.log(output);
+  }
+
+  function setStatus(message) {
+    document.getElementById("status").textContent = message;
+    debug(message);
+  }
+
+  // =====================================================
+  // 3. SEND MESSAGE TO INDEX
+  // =====================================================
+
+  function sendToStocktake(type, extra) {
+    if (!window.opener || window.opener.closed) {
+      debug("Parent window not available");
+      return;
+    }
+
+    const message = Object.assign({
+      type: type,
+      token: token
+    }, extra || {});
+
+    const targetOrigin =
+      parentOrigin && parentOrigin !== "null"
+        ? parentOrigin
+        : "*";
+
+    window.opener.postMessage(message, targetOrigin);
+
+    debug("Message sent", {
+      type: type,
+      targetOrigin: targetOrigin
+    });
+  }
+
+  // =====================================================
+  // 4. CAMERA START
+  // =====================================================
+
+  async function startCamera() {
+    if (isRunning) {
+      debug("Camera is already running");
+      return;
+    }
+
+    try {
+      if (!window.isSecureContext) {
+        throw new Error("Page is not a secure HTTPS context.");
+      }
+
+      if (!navigator.mediaDevices ||
+          !navigator.mediaDevices.getUserMedia) {
+        throw new Error("Browser does not support camera access.");
+      }
+
+      setStatus("Requesting camera permission...");
+
+      const cameras = await Html5Qrcode.getCameras();
+
+      debug("Available cameras", cameras);
+
+      if (!cameras || cameras.length === 0) {
+        throw new Error("No camera found on this device.");
+      }
+
+      scanner = new Html5Qrcode("reader");
+
+      const config = {
+        fps: 12,
+        qrbox: function(width, height) {
+          return {
+            width: Math.min(width * 0.9, 450),
+            height: Math.min(height * 0.45, 180)
+          };
+        },
+        aspectRatio: 1.777
+      };
+
+      const cameraConfig = {
+        facingMode: "environment"
+      };
+
+      await scanner.start(
+        cameraConfig,
+        config,
+        onScanSuccess,
+        onScanFailure
+      );
+
+      isRunning = true;
+      scanLocked = false;
+
+      setStatus("Camera opened successfully.");
+
+      sendToStocktake("STOCKTAKE_CAMERA_OPENED");
+
+    } catch (error) {
+      isRunning = false;
+
+      const message =
+        error && error.message
+          ? error.message
+          : String(error);
+
+      setStatus("CAMERA ERROR: " + message);
+
+      debug("Camera start error", {
+        name: error && error.name,
+        message: message,
+        stack: error && error.stack
+      });
+
+      sendToStocktake("STOCKTAKE_CAMERA_ERROR", {
+        message: message,
+        name: error && error.name
+      });
+    }
+  }
+
+  // =====================================================
+  // 5. BARCODE SUCCESS
+  // =====================================================
+
+  function onScanSuccess(decodedText, decodedResult) {
+    if (scanLocked) return;
+
+    scanLocked = true;
+
+    const barcode = String(decodedText || "").trim();
+
+    if (!barcode) {
+      scanLocked = false;
+      return;
+    }
+
+    document.getElementById("lastBarcode").textContent = barcode;
+
+    setStatus("Barcode detected: " + barcode);
+
+    debug("Barcode result", {
+      barcode: barcode,
+      format: decodedResult &&
+              decodedResult.result &&
+              decodedResult.result.format
+                ? decodedResult.result.format.formatName
+                : "Unknown"
+    });
+
+    sendToStocktake("STOCKTAKE_BARCODE", {
+      barcode: barcode
+    });
+
+    // Chờ một chút để tránh đọc lặp cùng một mã.
+    setTimeout(function() {
+      scanLocked = false;
+      setStatus("Ready to scan next barcode.");
+    }, 1200);
+  }
+
+  function onScanFailure(error) {
+    // Không ghi log từng frame vì sẽ làm đầy debug.
+  }
+
+  // =====================================================
+  // 6. CAMERA STOP
+  // =====================================================
+
+  async function stopCamera() {
+    try {
+      if (scanner && isRunning) {
+        await scanner.stop();
+        await scanner.clear();
+      }
+
+      scanner = null;
+      isRunning = false;
+      scanLocked = false;
+
+      setStatus("Camera stopped.");
+
+      sendToStocktake("STOCKTAKE_CAMERA_CLOSED");
+
+    } catch (error) {
+      debug("Camera stop error", error);
+    }
+  }
+
+  // =====================================================
+  // 7. CLOSE PAGE
+  // =====================================================
+
+  async function closePage() {
+    await stopCamera();
+    window.close();
+  }
+
+  // =====================================================
+  // 8. INITIALIZATION
+  // =====================================================
+
+  window.addEventListener("load", function() {
+    debug("Scanner page loaded");
+
+    debug("Configuration", {
+      tokenExists: !!token,
+      parentOrigin: parentOrigin,
+      secureContext: window.isSecureContext,
+      userAgent: navigator.userAgent
+    });
+
+    if (!token) {
+      setStatus("ERROR: Missing token parameter.");
+      return;
+    }
+
+    if (!window.opener) {
+      setStatus("ERROR: Parent window is not available.");
+      return;
+    }
+
+    sendToStocktake("STOCKTAKE_READY");
+
+    // Tự động mở camera khi trang được tải.
+    startCamera();
+  });
+
+  window.addEventListener("beforeunload", function() {
+    sendToStocktake("STOCKTAKE_CAMERA_CLOSED");
+  });
+
+</script>
+
+</body>
+</html>
