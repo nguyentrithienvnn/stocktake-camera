@@ -3,6 +3,7 @@
 <html>
 <head>
   <meta charset="UTF-8">
+
   <meta name="viewport"
         content="width=device-width, initial-scale=1, maximum-scale=1">
 
@@ -11,9 +12,7 @@
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 
   <style>
-    * {
-      box-sizing: border-box;
-    }
+    * { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -24,13 +23,13 @@
     }
 
     h2 {
-      margin-top: 5px;
       color: #93c5fd;
+      margin: 5px 0 12px;
     }
 
     #reader {
       width: 100%;
-      max-width: 600px;
+      max-width: 650px;
       margin: 12px auto;
       background: black;
       border-radius: 10px;
@@ -47,27 +46,16 @@
 
     button {
       border: none;
-      padding: 12px 18px;
+      padding: 12px 15px;
       border-radius: 6px;
-      font-size: 15px;
+      font-size: 14px;
       font-weight: bold;
       margin: 4px;
     }
 
-    .green {
-      background: #16a34a;
-      color: white;
-    }
-
-    .red {
-      background: #dc2626;
-      color: white;
-    }
-
-    .gray {
-      background: #64748b;
-      color: white;
-    }
+    .green { background: #16a34a; color: white; }
+    .red { background: #dc2626; color: white; }
+    .gray { background: #64748b; color: white; }
 
     #debug {
       white-space: pre-wrap;
@@ -77,8 +65,15 @@
       padding: 10px;
       border-radius: 6px;
       font-size: 12px;
-      max-height: 180px;
+      max-height: 220px;
       overflow-y: auto;
+    }
+
+    #lastBarcode {
+      color: #86efac;
+      font-size: 20px;
+      font-weight: bold;
+      overflow-wrap: anywhere;
     }
   </style>
 </head>
@@ -94,22 +89,31 @@
   <div id="reader"></div>
 
   <div style="text-align:center">
-    <button class="green" onclick="startCamera()">START CAMERA</button>
-    <button class="red" onclick="stopCamera()">STOP CAMERA</button>
-    <button class="gray" onclick="closePage()">CLOSE</button>
+    <button class="green" onclick="startCamera()">
+      START CAMERA
+    </button>
+
+    <button class="red" onclick="stopCamera()">
+      STOP CAMERA
+    </button>
+
+    <button class="gray" onclick="closePage()">
+      CLOSE
+    </button>
   </div>
 
   <div class="status">
-    Last barcode: <b id="lastBarcode">---</b>
+    Last Barcode:
+    <div id="lastBarcode">---</div>
   </div>
 
-  <b>DEBUG LOG</b>
+  <b>CAMERA DEBUG LOG</b>
   <pre id="debug"></pre>
 
 <script>
-  // =====================================================
+  //==================================================
   // 1. CONFIGURATION
-  // =====================================================
+  //==================================================
 
   const params = new URLSearchParams(window.location.search);
 
@@ -119,10 +123,12 @@
   let scanner = null;
   let isRunning = false;
   let scanLocked = false;
+  let lastDetected = "";
+  let lastDetectedTime = 0;
 
-  // =====================================================
+  //==================================================
   // 2. DEBUG
-  // =====================================================
+  //==================================================
 
   function debug(message, data) {
     const time = new Date().toLocaleTimeString();
@@ -138,6 +144,7 @@
     }
 
     const box = document.getElementById("debug");
+
     box.textContent += output + "\n\n";
     box.scrollTop = box.scrollHeight;
 
@@ -149,9 +156,9 @@
     debug(message);
   }
 
-  // =====================================================
-  // 3. SEND MESSAGE TO INDEX
-  // =====================================================
+  //==================================================
+  // 3. MESSAGE TO INDEX
+  //==================================================
 
   function sendToStocktake(type, extra) {
     if (!window.opener || window.opener.closed) {
@@ -169,63 +176,111 @@
         ? parentOrigin
         : "*";
 
-    window.opener.postMessage(message, targetOrigin);
+    try {
+      window.opener.postMessage(message, targetOrigin);
 
-    debug("Message sent", {
-      type: type,
-      targetOrigin: targetOrigin
-    });
+      debug("Message sent", {
+        type: type,
+        targetOrigin: targetOrigin
+      });
+
+    } catch (error) {
+      debug("postMessage error", error.message);
+    }
   }
 
-  // =====================================================
-  // 4. CAMERA START
-  // =====================================================
+  //==================================================
+  // 4. SUPPORTED BARCODE FORMATS
+  //==================================================
+
+  function getSupportedFormats() {
+    const F = Html5QrcodeSupportedFormats;
+
+    return [
+      F.CODE_128,
+      F.CODE_39,
+      F.CODE_93,
+      F.EAN_13,
+      F.EAN_8,
+      F.UPC_A,
+      F.UPC_E,
+      F.ITF,
+      F.CODABAR
+    ];
+  }
+
+  //==================================================
+  // 5. START CAMERA
+  //==================================================
 
   async function startCamera() {
     if (isRunning) {
-      debug("Camera is already running");
+      debug("Camera already running");
       return;
     }
 
     try {
       if (!window.isSecureContext) {
-        throw new Error("Page is not a secure HTTPS context.");
+        throw new Error("Not HTTPS secure context");
       }
 
       if (!navigator.mediaDevices ||
           !navigator.mediaDevices.getUserMedia) {
-        throw new Error("Browser does not support camera access.");
+        throw new Error("Browser camera API unavailable");
       }
 
-      setStatus("Requesting camera permission...");
+      if (typeof Html5Qrcode === "undefined") {
+        throw new Error("html5-qrcode library not loaded");
+      }
+
+      setStatus("Checking camera...");
 
       const cameras = await Html5Qrcode.getCameras();
 
       debug("Available cameras", cameras);
 
       if (!cameras || cameras.length === 0) {
-        throw new Error("No camera found on this device.");
+        throw new Error("No camera found");
       }
 
-      scanner = new Html5Qrcode("reader");
+      // Prefer rear camera
+      let selectedCamera = cameras[cameras.length - 1];
+
+      const rearCamera = cameras.find(function(camera) {
+        return /back|rear|environment/i.test(camera.label || "");
+      });
+
+      if (rearCamera) {
+        selectedCamera = rearCamera;
+      }
+
+      debug("Selected camera", selectedCamera);
+
+      scanner = new Html5Qrcode(
+        "reader",
+        {
+          formatsToSupport: getSupportedFormats(),
+          verbose: false
+        }
+      );
 
       const config = {
         fps: 12,
+
         qrbox: function(width, height) {
           return {
-            width: Math.min(width * 0.9, 450),
-            height: Math.min(height * 0.45, 180)
+            width: Math.min(Math.floor(width * 0.9), 500),
+            height: Math.min(Math.floor(height * 0.45), 200)
           };
         },
+
         aspectRatio: 1.777
       };
 
-      const cameraConfig = {
-        facingMode: "environment"
-      };
+      setStatus("Starting rear camera...");
 
       await scanner.start(
-        cameraConfig,
+        selectedCamera.id,
         config,
         onScanSuccess,
         onScanFailure
@@ -234,7 +289,7 @@
       isRunning = true;
       scanLocked = false;
 
-      setStatus("Camera opened successfully.");
+      setStatus("Camera opened successfully. Ready to scan.");
 
       sendToStocktake("STOCKTAKE_CAMERA_OPENED");
 
@@ -261,40 +316,49 @@
     }
   }
 
-  // =====================================================
-  // 5. BARCODE SUCCESS
-  // =====================================================
+  //==================================================
+  // 6. BARCODE SUCCESS
+  //==================================================
 
   function onScanSuccess(decodedText, decodedResult) {
+    const barcode = String(decodedText || "").trim();
+
+    if (!barcode) return;
+
+    const now = Date.now();
+
+    if (barcode === lastDetected &&
+        now - lastDetectedTime < 1500) {
+      return;
+    }
+
     if (scanLocked) return;
 
     scanLocked = true;
-
-    const barcode = String(decodedText || "").trim();
-
-    if (!barcode) {
-      scanLocked = false;
-      return;
-    }
+    lastDetected = barcode;
+    lastDetectedTime = now;
 
     document.getElementById("lastBarcode").textContent = barcode;
 
     setStatus("Barcode detected: " + barcode);
 
+    let format = "Unknown";
+
+    try {
+      format = decodedResult.result.format.formatName;
+    } catch (e) {}
+
     debug("Barcode result", {
       barcode: barcode,
-      format: decodedResult &&
-              decodedResult.result &&
-              decodedResult.result.format
-                ? decodedResult.result.format.formatName
-                : "Unknown"
+      format: format
     });
 
     sendToStocktake("STOCKTAKE_BARCODE", {
-      barcode: barcode
+      barcode: barcode,
+      format: format
     });
 
-    // Chờ một chút để tránh đọc lặp cùng một mã.
+    // Lock briefly to avoid repeated scans of same label.
     setTimeout(function() {
       scanLocked = false;
       setStatus("Ready to scan next barcode.");
@@ -302,12 +366,12 @@
   }
 
   function onScanFailure(error) {
-    // Không ghi log từng frame vì sẽ làm đầy debug.
+    // Không ghi log từng frame để tránh quá tải.
   }
 
-  // =====================================================
-  // 6. CAMERA STOP
-  // =====================================================
+  //==================================================
+  // 7. STOP CAMERA
+  //==================================================
 
   async function stopCamera() {
     try {
@@ -325,27 +389,29 @@
       sendToStocktake("STOCKTAKE_CAMERA_CLOSED");
 
     } catch (error) {
-      debug("Camera stop error", error);
+      debug("Camera stop error", {
+        message: error.message || String(error)
+      });
     }
   }
 
-  // =====================================================
-  // 7. CLOSE PAGE
-  // =====================================================
+  //==================================================
+  // 8. CLOSE PAGE
+  //==================================================
 
   async function closePage() {
     await stopCamera();
     window.close();
   }
 
-  // =====================================================
-  // 8. INITIALIZATION
-  // =====================================================
+  //==================================================
+  // 9. INITIALIZATION
+  //==================================================
 
   window.addEventListener("load", function() {
     debug("Scanner page loaded");
 
-    debug("Configuration", {
+    debug("Browser information", {
       tokenExists: !!token,
       parentOrigin: parentOrigin,
       secureContext: window.isSecureContext,
@@ -353,18 +419,18 @@
     });
 
     if (!token) {
-      setStatus("ERROR: Missing token parameter.");
+      setStatus("ERROR: Missing token");
       return;
     }
 
     if (!window.opener) {
-      setStatus("ERROR: Parent window is not available.");
+      setStatus("ERROR: Parent window unavailable");
       return;
     }
 
     sendToStocktake("STOCKTAKE_READY");
 
-    // Tự động mở camera khi trang được tải.
+    // Auto start
     startCamera();
   });
 
@@ -376,4 +442,5 @@
 
 </body>
 </html>
+
 
